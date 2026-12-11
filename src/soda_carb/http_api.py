@@ -6,8 +6,11 @@ import json
 from typing import Any, Callable
 from urllib.parse import urlparse
 
-from soda_carb.ammonia_feed.contracts import WindowSpec
-from soda_carb.column_ledger.contracts import LedgerConflictError
+from soda_carb.ammonia_feed.contracts import TowerSample, WindowSpec
+from soda_carb.column_ledger.contracts import (
+    LedgerConflictError,
+    StaleVersionRejectedError,
+)
 from soda_carb.crystal_accum.contracts import VersionMismatchError
 from soda_carb.pipeline import SodaCarbPipeline
 
@@ -26,6 +29,7 @@ class SodaCarbApp:
             ("GET", "/v1/quarantine"): self._handle_quarantine,
             ("POST", "/v1/towers/ingest"): self._handle_ingest,
             ("POST", "/v1/towers/reconcile"): self._handle_reconcile,
+            ("POST", "/v1/towers/retest"): self._handle_retest,
             ("POST", "/v1/towers/retract"): self._handle_retract,
         }
 
@@ -68,6 +72,8 @@ class SodaCarbApp:
             return handler(payload)
         except (KeyError, TypeError, ValueError, VersionMismatchError) as exc:
             return HTTPStatus.BAD_REQUEST, {"error": str(exc), "code": "VALIDATION_ERROR"}
+        except StaleVersionRejectedError as exc:
+            return HTTPStatus.CONFLICT, {"error": str(exc), "code": "STALE_VERSION_REJECTED"}
         except LedgerConflictError as exc:
             return HTTPStatus.CONFLICT, {"error": str(exc), "code": "LEDGER_CONFLICT"}
         except LookupError as exc:
@@ -106,6 +112,27 @@ class SodaCarbApp:
         return HTTPStatus.OK, result
 
     def _handle_reconcile(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        # Preferred mode: reconcile from the readings each batch actually
+        # adopted (duplicate uids collapsed, prospective retests reflected),
+        # so the report cannot count submissions that were never booked.
+        batch_ids = payload.get("batch_ids")
+        if batch_ids is not None:
+            if not isinstance(batch_ids, list) or not batch_ids:
+                raise ValueError("batch_ids must be a non-empty list when provided")
+            window = (
+                WindowSpec(
+                    window_start_ts=int(payload["window_start_ts"]),
+                    window_end_ts=int(payload["window_end_ts"]),
+                )
+                if "window_start_ts" in payload and "window_end_ts" in payload
+                else None
+            )
+            report = self.pipeline.reconcile_adopted(
+                batch_ids=[str(bid) for bid in batch_ids],
+                window=window,
+            )
+            return HTTPStatus.OK, report
+
         window = WindowSpec(
             window_start_ts=int(payload["window_start_ts"]),
             window_end_ts=int(payload["window_end_ts"]),
@@ -118,6 +145,18 @@ class SodaCarbApp:
             version_id=str(version_id) if version_id is not None else None,
         )
         return HTTPStatus.OK, report.to_dict()
+
+    def _handle_retest(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        self.pipeline.retest_guard.validate_request_fields(payload)
+        batch_id = str(payload["batch_id"])
+        retest = TowerSample.from_dict(payload)
+        version_id = payload.get("version_id")
+        result = self.pipeline.submit_retest(
+            retest=retest,
+            batch_id=batch_id,
+            version_id=str(version_id) if version_id is not None else None,
+        )
+        return HTTPStatus.OK, result
 
     def _handle_retract(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         shard_tag = str(payload["shard_tag"])

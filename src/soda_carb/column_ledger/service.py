@@ -4,16 +4,20 @@ import hashlib
 import json
 import sqlite3
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator, Sequence
 
 from soda_carb.column_ledger.contracts import (
+    AdoptedReading,
     AuditEvent,
     CarbRuleVersion,
     CheckpointSnapshot,
     IdempotencyReceipt,
+    LedgerConcurrencyConflict,
     LedgerConflictError,
     QuarantineRecord,
+    RetestDecisionRecord,
     RetractionResult,
 )
 
@@ -29,10 +33,31 @@ class ColumnLedgerService:
         self._bootstrap_schema()
 
     def _configure_wal(self) -> None:
+        # Cross-process writers (e.g. two server workers) must wait instead of
+        # failing immediately when another batch holds the write lock.
+        self._conn.execute("PRAGMA busy_timeout=5000;")
         if self._db_path != ":memory:":
             self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._conn.execute("PRAGMA foreign_keys=ON;")
+
+    @contextmanager
+    def _write_tx(self) -> Iterator[sqlite3.Connection]:
+        """Serialize writers at the transaction boundary.
+
+        ``BEGIN IMMEDIATE`` acquires the WAL write lock up front, so two
+        concurrent batches cannot both read the same checkpoint and then
+        clobber each other's samples_seen on commit; blocked writers retry
+        after busy_timeout and observe the winner's committed snapshot.
+        """
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield self._conn
+        except Exception:
+            self._conn.rollback()
+            raise
+        else:
+            self._conn.commit()
 
     def _bootstrap_schema(self) -> None:
         self._conn.executescript(
@@ -82,6 +107,36 @@ class ColumnLedgerService:
                 detail_json TEXT NOT NULL,
                 event_ts INTEGER NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS carb_adopted_readings (
+                row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id TEXT NOT NULL,
+                version_id TEXT NOT NULL,
+                sample_uid TEXT NOT NULL,
+                tower_no TEXT NOT NULL,
+                sampled_ts INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                source TEXT NOT NULL,
+                gate_reason TEXT NOT NULL,
+                recorded_ts INTEGER NOT NULL,
+                UNIQUE(batch_id, sample_uid)
+            );
+            CREATE INDEX IF NOT EXISTS idx_adopted_uid
+                ON carb_adopted_readings(sample_uid);
+            CREATE TABLE IF NOT EXISTS carb_retest_decisions (
+                decision_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sample_uid TEXT NOT NULL,
+                batch_id TEXT NOT NULL,
+                version_id TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                basis_code TEXT NOT NULL,
+                basis_detail TEXT NOT NULL,
+                max_relative_delta REAL NOT NULL,
+                original_yield REAL,
+                retest_yield REAL,
+                recorded_ts INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_retest_uid
+                ON carb_retest_decisions(sample_uid);
             """
         )
         self._conn.commit()
@@ -96,7 +151,7 @@ class ColumnLedgerService:
         activate: bool = True,
     ) -> CarbRuleVersion:
         now = int(time.time())
-        with self._conn:
+        with self._write_tx():
             cur = self._conn.execute(
                 "SELECT version_id, revision FROM carb_rule_versions WHERE is_active = 1"
             ).fetchone()
@@ -216,9 +271,11 @@ class ColumnLedgerService:
         samples_seen: int,
         payload_digest: str,
         response_summary: dict[str, Any],
+        adopted_readings: Sequence[AdoptedReading] = (),
+        expected_parent_checkpoint_id: str | None = None,
     ) -> CheckpointSnapshot:
         now = int(time.time())
-        with self._conn:
+        with self._write_tx():
             prior = self._conn.execute(
                 "SELECT payload_digest, checkpoint_id FROM carb_idempotency WHERE batch_id = ?",
                 (batch_id,),
@@ -244,6 +301,16 @@ class ColumnLedgerService:
                 (version_id,),
             ).fetchone()
             parent_id = str(parent["checkpoint_id"]) if parent is not None else None
+            if (
+                expected_parent_checkpoint_id is not None
+                and parent_id != expected_parent_checkpoint_id
+            ):
+                # Another writer committed first; the caller's gradient/count
+                # math is based on a stale parent and must be recomputed.
+                raise LedgerConcurrencyConflict(
+                    f"checkpoint parent moved: expected {expected_parent_checkpoint_id}, "
+                    f"latest is {parent_id}; retry batch {batch_id} against the fresh checkpoint"
+                )
             ckpt_id = f"ckpt-{version_id}-{batch_id}-{payload_digest[:8]}"
             canonical_tags = sorted(set(shard_tags))
             self._conn.execute(
@@ -275,6 +342,26 @@ class ColumnLedgerService:
                 """,
                 (batch_id, payload_digest, ckpt_id, json.dumps(merged_resp), now),
             )
+            for reading in adopted_readings:
+                self._conn.execute(
+                    """
+                    INSERT INTO carb_adopted_readings
+                        (batch_id, version_id, sample_uid, tower_no, sampled_ts,
+                         payload_json, source, gate_reason, recorded_ts)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        reading.batch_id,
+                        reading.version_id,
+                        reading.sample_uid,
+                        reading.tower_no,
+                        int(reading.sampled_ts),
+                        json.dumps(reading.to_sample_dict()),
+                        reading.source,
+                        reading.gate_reason,
+                        now,
+                    ),
+                )
             self._append_audit_in_tx(
                 "CHECKPOINT_COMMITTED",
                 ckpt_id,
@@ -290,7 +377,7 @@ class ColumnLedgerService:
     def retract_shard(self, shard_tag: str, reason: str, version_id: str | None = None) -> RetractionResult:
         target_vid = version_id or self.get_active_version().version_id
         now = int(time.time())
-        with self._conn:
+        with self._write_tx():
             rows = self._conn.execute(
                 """
                 SELECT * FROM carb_checkpoints
@@ -323,6 +410,10 @@ class ColumnLedgerService:
             )
             for bid in retracted_batches:
                 self._conn.execute("DELETE FROM carb_idempotency WHERE batch_id = ?", (bid,))
+                self._conn.execute(
+                    "DELETE FROM carb_adopted_readings WHERE batch_id = ?",
+                    (bid,),
+                )
             restored_row = self._conn.execute(
                 """
                 SELECT * FROM carb_checkpoints
@@ -357,7 +448,7 @@ class ColumnLedgerService:
         action: str,
     ) -> QuarantineRecord:
         now = int(time.time())
-        with self._conn:
+        with self._write_tx():
             cur = self._conn.execute(
                 """
                 INSERT INTO carb_quarantine
@@ -420,6 +511,178 @@ class ColumnLedgerService:
             )
             for r in rows
         ]
+
+    def list_adopted_readings(
+        self,
+        batch_id: str | None = None,
+        sample_uid: str | None = None,
+    ) -> list[AdoptedReading]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if batch_id is not None:
+            clauses.append("batch_id = ?")
+            params.append(batch_id)
+        if sample_uid is not None:
+            clauses.append("sample_uid = ?")
+            params.append(sample_uid)
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        rows = self._conn.execute(
+            f"SELECT * FROM carb_adopted_readings{where} ORDER BY row_id ASC",
+            tuple(params),
+        ).fetchall()
+        return [self._row_to_adopted_reading(row) for row in rows]
+
+    def get_adopted_reading(self, batch_id: str, sample_uid: str) -> AdoptedReading | None:
+        row = self._conn.execute(
+            """
+            SELECT * FROM carb_adopted_readings
+            WHERE batch_id = ? AND sample_uid = ?
+            """,
+            (batch_id, sample_uid),
+        ).fetchone()
+        return None if row is None else self._row_to_adopted_reading(row)
+
+    def replace_adopted_reading(self, reading: AdoptedReading) -> None:
+        """Prospectively overwrite one adopted reading; callers must never mutate receipts."""
+        now = int(time.time())
+        with self._write_tx():
+            cur = self._conn.execute(
+                "SELECT row_id FROM carb_adopted_readings WHERE batch_id = ? AND sample_uid = ?",
+                (reading.batch_id, reading.sample_uid),
+            ).fetchone()
+            if cur is None:
+                raise LookupError(
+                    f"no adopted reading for sample {reading.sample_uid} in batch {reading.batch_id}"
+                )
+            self._conn.execute(
+                """
+                UPDATE carb_adopted_readings
+                SET version_id = ?, tower_no = ?, sampled_ts = ?, payload_json = ?,
+                    source = ?, gate_reason = ?, recorded_ts = ?
+                WHERE batch_id = ? AND sample_uid = ?
+                """,
+                (
+                    reading.version_id,
+                    reading.tower_no,
+                    int(reading.sampled_ts),
+                    json.dumps(reading.to_sample_dict()),
+                    reading.source,
+                    reading.gate_reason,
+                    now,
+                    reading.batch_id,
+                    reading.sample_uid,
+                ),
+            )
+            self._append_audit_in_tx(
+                "RETEST_ADOPTED",
+                reading.sample_uid,
+                reading.version_id,
+                {"batch_id": reading.batch_id, "source": reading.source},
+                now,
+            )
+
+    def record_retest_decision(
+        self,
+        sample_uid: str,
+        batch_id: str,
+        version_id: str,
+        decision: str,
+        basis_code: str,
+        basis_detail: str,
+        max_relative_delta: float,
+        original_yield: float | None,
+        retest_yield: float | None,
+    ) -> RetestDecisionRecord:
+        now = int(time.time())
+        with self._write_tx():
+            cur = self._conn.execute(
+                """
+                INSERT INTO carb_retest_decisions
+                    (sample_uid, batch_id, version_id, decision, basis_code, basis_detail,
+                     max_relative_delta, original_yield, retest_yield, recorded_ts)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    sample_uid,
+                    batch_id,
+                    version_id,
+                    decision,
+                    basis_code,
+                    basis_detail,
+                    float(max_relative_delta),
+                    None if original_yield is None else float(original_yield),
+                    None if retest_yield is None else float(retest_yield),
+                    now,
+                ),
+            )
+            decision_id = int(cur.lastrowid)
+            self._append_audit_in_tx(
+                "RETEST_DECIDED",
+                sample_uid,
+                version_id,
+                {
+                    "batch_id": batch_id,
+                    "decision": decision,
+                    "basis_code": basis_code,
+                    "max_relative_delta": float(max_relative_delta),
+                },
+                now,
+            )
+        return RetestDecisionRecord(
+            decision_id=decision_id,
+            sample_uid=sample_uid,
+            batch_id=batch_id,
+            version_id=version_id,
+            decision=decision,
+            basis_code=basis_code,
+            basis_detail=basis_detail,
+            max_relative_delta=float(max_relative_delta),
+            original_yield=original_yield,
+            retest_yield=retest_yield,
+            recorded_ts=now,
+        )
+
+    def list_retest_decisions(self, limit: int = 50) -> list[RetestDecisionRecord]:
+        rows = self._conn.execute(
+            "SELECT * FROM carb_retest_decisions ORDER BY decision_id DESC LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [
+            RetestDecisionRecord(
+                decision_id=int(r["decision_id"]),
+                sample_uid=str(r["sample_uid"]),
+                batch_id=str(r["batch_id"]),
+                version_id=str(r["version_id"]),
+                decision=str(r["decision"]),
+                basis_code=str(r["basis_code"]),
+                basis_detail=str(r["basis_detail"]),
+                max_relative_delta=float(r["max_relative_delta"]),
+                original_yield=None if r["original_yield"] is None else float(r["original_yield"]),
+                retest_yield=None if r["retest_yield"] is None else float(r["retest_yield"]),
+                recorded_ts=int(r["recorded_ts"]),
+            )
+            for r in rows
+        ]
+
+    @staticmethod
+    def _row_to_adopted_reading(row: sqlite3.Row) -> AdoptedReading:
+        payload = json.loads(row["payload_json"])
+        return AdoptedReading(
+            batch_id=str(row["batch_id"]),
+            version_id=str(row["version_id"]),
+            sample_uid=str(row["sample_uid"]),
+            tower_no=str(payload["tower_no"]),
+            sampled_ts=int(payload["sampled_ts"]),
+            kiln_co2_pct=float(payload["kiln_co2_pct"]),
+            bottom_temp_c=float(payload["bottom_temp_c"]),
+            titer_nd=float(payload["titer_nd"]),
+            brine_flow_m3h=float(payload["brine_flow_m3h"]),
+            observed_yield=float(payload["observed_yield"]),
+            is_idle_pad=bool(payload["is_idle_pad"]),
+            shard_tag=str(payload["shard_tag"]),
+            source=str(row["source"]),
+            gate_reason=str(row["gate_reason"]),
+        )
 
     def _append_audit_in_tx(
         self,

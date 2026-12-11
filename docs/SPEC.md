@@ -51,6 +51,15 @@
 - `carb_idempotency`: 存储 `batch_id`、`payload_digest` 与返回摘要 JSON，保障重放幂等。
 - `carb_quarantine`: 存储被隔离的塔分片、隔离原因码、残差指标与时间戳。
 - `carb_audit_log`: 记录版本切换、批次提交、分片撤回与回滚的不可变审计流水。
+- `carb_adopted_readings`: 每个已提交批次按 `(batch_id, sample_uid)` 唯一存储**实际采纳**的读数（含门禁原因与来源 `INGEST`/`RETEST`）。同批重复采样编号在此之前已折叠为一行；对账只能基于本表重建，不能基于原始上报体。
+- `carb_retest_decisions`: 不可变的迟到复测裁决流水，记录 `ADOPTED`/`REJECTED`、裁决依据码（死区、物理包络、门禁失败、跨工艺版本、原读数不存在等）、最大相对偏差与前后结晶率。
+
+### 2.1 并发与一致性保证
+
+- 所有写事务以 `BEGIN IMMEDIATE` 开启并配合 `busy_timeout=5000`，跨进程写入者在 WAL 写锁上排队。
+- 检查点提交携带 `expected_parent_checkpoint_id` 乐观校验：若父检查点已被其他进程推进，账本抛出 `LedgerConcurrencyConflict`，pipeline 重新读取最新检查点、重算梯度与计数后重试，保证每个有效并发批次都独立入账，`samples_seen` 不丢失。
+- 进程内由 pipeline 级 `RLock` 串行化；同 `batch_id` 并发提交只有一个真正建检查点，其余走幂等回执。
+- 显式指定非激活工艺版本的上报抛出 `StaleVersionRejectedError`，HTTP 映射为 `409 STALE_VERSION_REJECTED`。
 
 ## 3. HTTP 接口契约
 
@@ -60,6 +69,9 @@
 - `GET /routes` -> `200 {"routes": [...]}`
 - `GET /v1/versions/current` -> `200 {CarbRuleVersion 字段}`
 - `GET /v1/quarantine` -> `200 {"items": [...]}`
-- `POST /v1/towers/ingest` -> 请求体包含 `batch_id`, `window_start_ts`, `window_end_ts`, `samples`；返回聚合统计、更新后权重及检查点 ID。
-- `POST /v1/towers/reconcile` -> 请求体包含 `window_start_ts`, `window_end_ts`, `samples`；返回五态等价对拍误差与结晶率残差摘要。
-- `POST /v1/towers/retract` -> 请求体包含 `shard_tag` 与 `reason`；返回撤回结果及回滚恢复后的检查点快照。
+- `POST /v1/towers/ingest` -> 请求体包含 `batch_id`, `window_start_ts`, `window_end_ts`, `samples`；返回聚合统计、更新后权重及检查点 ID。`feed_counts` 额外包含 `submitted`、`unique` 与 `duplicate_uid_dropped`；同批重复 `sample_uid` 按确定性全字段次序只采纳一条，微批在去重集合上切分，因此微批结果与整批严格一致。
+- `POST /v1/towers/reconcile` -> 两种模式：
+  - 传 `batch_ids`（推荐）：从 `carb_adopted_readings` 重建各批**采纳读数**后对账，返回 `source="ADOPTED_LEDGER"`、每批采纳计数与五态等价对拍误差，重复编号与已采纳复测均不会扰动样本数。
+  - 传 `window_start_ts`/`window_end_ts`/`samples`：保留对临时上报体的直接对账（不落账）。
+- `POST /v1/towers/retest` -> 迟到复测裁决。请求体为完整采样字段加 `batch_id`；系统依据“原读数是否存在、工艺版本是否一致、是否通过同一上报表门禁、物理量包络、2% 死区、50% 离群上限”裁决 `ADOPTED`/`REJECTED` 并回传 `basis_code`/`basis_detail`。采纳只**前向替换** `carb_adopted_readings` 中的生效读数，已发检查点与回执保持不可变。
+- `POST /v1/towers/retract` -> 请求体包含 `shard_tag` 与 `reason`；返回撤回结果及回滚恢复后的检查点快照，同时清理被撤批次的采纳读数。

@@ -8,6 +8,18 @@ class LedgerConflictError(RuntimeError):
     """Raised when an optimistic-lock version update or ledger transition conflicts."""
 
 
+class LedgerConcurrencyConflict(LedgerConflictError):
+    """Raised when a batch commits against a checkpoint another writer already advanced.
+
+    Callers are expected to re-read the latest checkpoint, recompute the batch
+    against the fresh state and retry, rather than silently overwriting counts.
+    """
+
+
+class StaleVersionRejectedError(RuntimeError):
+    """Raised when an ingest/retest request explicitly targets a non-active rule version."""
+
+
 @dataclass(frozen=True)
 class CarbRuleVersion:
     version_id: str
@@ -142,3 +154,86 @@ class AuditEvent:
     version_id: str
     detail: dict[str, Any]
     event_ts: int
+
+
+@dataclass(frozen=True)
+class AdoptedReading:
+    """The single reading adopted for a sample_uid within a committed batch.
+
+    Reconciliation must reconstruct batches from these rows so that duplicate
+    sample numbers and prospective retest corrections cannot change the counts
+    or residuals of an already published result.
+    """
+
+    batch_id: str
+    version_id: str
+    sample_uid: str
+    tower_no: str
+    sampled_ts: int
+    kiln_co2_pct: float
+    bottom_temp_c: float
+    titer_nd: float
+    brine_flow_m3h: float
+    observed_yield: float
+    is_idle_pad: bool
+    shard_tag: str
+    source: str  # "INGEST" | "RETEST"
+    gate_reason: str
+
+    def to_sample_dict(self) -> dict[str, Any]:
+        return {
+            "sample_uid": self.sample_uid,
+            "tower_no": self.tower_no,
+            "sampled_ts": self.sampled_ts,
+            "kiln_co2_pct": self.kiln_co2_pct,
+            "bottom_temp_c": self.bottom_temp_c,
+            "titer_nd": self.titer_nd,
+            "brine_flow_m3h": self.brine_flow_m3h,
+            "observed_yield": self.observed_yield,
+            "is_idle_pad": self.is_idle_pad,
+            "shard_tag": self.shard_tag,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = self.to_sample_dict()
+        payload.update(
+            {
+                "batch_id": self.batch_id,
+                "version_id": self.version_id,
+                "source": self.source,
+                "gate_reason": self.gate_reason,
+            }
+        )
+        return payload
+
+
+@dataclass(frozen=True)
+class RetestDecisionRecord:
+    """Immutable audit record of a late re-test adjudication."""
+
+    decision_id: int
+    sample_uid: str
+    batch_id: str
+    version_id: str
+    decision: str  # "ADOPTED" | "REJECTED"
+    basis_code: str
+    basis_detail: str
+    max_relative_delta: float
+    original_yield: float | None
+    retest_yield: float | None
+    recorded_ts: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "decision_id": self.decision_id,
+            "sample_uid": self.sample_uid,
+            "batch_id": self.batch_id,
+            "version_id": self.version_id,
+            "decision": self.decision,
+            "basis_code": self.basis_code,
+            "basis_detail": self.basis_detail,
+            "max_relative_delta": self.max_relative_delta,
+            "original_yield": self.original_yield,
+            "retest_yield": self.retest_yield,
+            "recorded_ts": self.recorded_ts,
+        }

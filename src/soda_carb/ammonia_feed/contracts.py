@@ -87,3 +87,4 @@ class FeedBatchReport:
     stale_dropped_count: int
     invalid_numeric_count: int
     shard_tags: tuple[str, ...]
+    duplicate_uid_dropped_count: int = 0

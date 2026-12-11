@@ -57,8 +57,9 @@ column_ledger (M6)
 - `GET /routes`：返回全部已注册 HTTP 路由清单。
 - `GET /v1/versions/current`：查询当前生效的碳化特征缩放与模型超参版本。
 - `GET /v1/quarantine`：查看因塔壁结疤或传感器异常被隔离的分片记录。
-- `POST /v1/towers/ingest`：提交一批碳化塔采样记录并执行端到端聚合与检查点提交。
-- `POST /v1/towers/reconcile`：对指定批次执行五态数值对齐与结晶率残差对账。
+- `POST /v1/towers/ingest`：提交一批碳化塔采样记录并执行端到端聚合与检查点提交。多塔并发批次各自落检查点；同批重复采样编号只计一次（微批与整批结果严格一致）；显式指定非激活工艺版本返回 `409 STALE_VERSION_REJECTED`。
+- `POST /v1/towers/reconcile`：传 `batch_ids` 时按各批**采纳读数**（而非原始上报体）做五态数值对齐与结晶率残差对账；也保留传完整采样体的临时对账模式。
+- `POST /v1/towers/retest`：提交迟到复测读数，系统按门禁、物理包络、死区与离群规则裁决采纳或拒收并回传依据；采纳仅前向生效，已发回执与检查点保持不可变。
 - `POST /v1/towers/retract`：撤回迟到或误报分片并回滚至上一已提交检查点状态。
 
 详细数据契约与架构边界请参阅 `docs/SPEC.md` 与 `docs/DESIGN.md`。

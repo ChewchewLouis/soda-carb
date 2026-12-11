@@ -35,6 +35,12 @@ class AmmoniaFeedService:
             if version_id is not None
             else self._ledger.get_active_version()
         )
+        # Repeated sampling numbers inside one batch are a single logical sample:
+        # the first reading under a deterministic total order is adopted and any
+        # further copies are dropped before gating so they can never inflate
+        # counts, weights or gradients (micro-batches stay identical to the
+        # full batch because both run on the deduplicated set).
+        unique_samples, duplicate_dropped = self.deduplicate_sample_uids(samples)
         gated: list[GatedTowerRecord] = []
         active_count = 0
         padded_count = 0
@@ -43,7 +49,7 @@ class AmmoniaFeedService:
         invalid_numeric = 0
         active_shards: set[str] = set()
 
-        for sample in samples:
+        for sample in unique_samples:
             if sample.sampled_ts > window.window_end_ts or (
                 not window.allow_equal_end and sample.sampled_ts == window.window_end_ts
             ):
@@ -53,7 +59,7 @@ class AmmoniaFeedService:
                 stale_dropped += 1
                 continue
 
-            pad_flag, reason = self._classify_slot(sample)
+            pad_flag, reason = self.classify_slot(sample)
             if pad_flag == "INVALID":
                 invalid_numeric += 1
                 gated.append(self._make_masked_record(sample, rule, reason))
@@ -96,6 +102,42 @@ class AmmoniaFeedService:
             stale_dropped_count=stale_dropped,
             invalid_numeric_count=invalid_numeric,
             shard_tags=tuple(sorted(active_shards)),
+            duplicate_uid_dropped_count=duplicate_dropped,
+        )
+
+    @staticmethod
+    def deduplicate_sample_uids(
+        samples: Sequence[TowerSample],
+    ) -> tuple[tuple[TowerSample, ...], int]:
+        """Collapse repeated sample_uid values onto one deterministically chosen reading.
+
+        The tie-break key uses every reading field, so the surviving record does
+        not depend on network arrival order or list ordering; the result is
+        therefore identical across single-stream, micro-batch, full-batch and
+        shuffled executions.
+        """
+        chosen: dict[str, TowerSample] = {}
+        for sample in samples:
+            incumbent = chosen.get(sample.sample_uid)
+            if incumbent is None or AmmoniaFeedService._dedup_rank(sample) < AmmoniaFeedService._dedup_rank(
+                incumbent
+            ):
+                chosen[sample.sample_uid] = sample
+        unique = tuple(sorted(chosen.values(), key=lambda item: (item.sample_uid, item.sampled_ts)))
+        return unique, len(samples) - len(unique)
+
+    @staticmethod
+    def _dedup_rank(sample: TowerSample) -> tuple[Any, ...]:
+        return (
+            sample.sampled_ts,
+            sample.tower_no,
+            sample.shard_tag,
+            sample.kiln_co2_pct,
+            sample.bottom_temp_c,
+            sample.titer_nd,
+            sample.brine_flow_m3h,
+            sample.observed_yield,
+            sample.is_idle_pad,
         )
 
     def partition_micro_batches(
@@ -138,6 +180,10 @@ class AmmoniaFeedService:
     @staticmethod
     def parse_payload_samples(raw_items: Iterable[dict]) -> tuple[TowerSample, ...]:
         return tuple(TowerSample.from_dict(item) for item in raw_items)
+
+    def classify_slot(self, sample: TowerSample) -> tuple[str, str]:
+        """Public gate classification: ("ACTIVE"|"PAD"|"INVALID", reason code)."""
+        return self._classify_slot(sample)
 
     def _classify_slot(self, sample: TowerSample) -> tuple[str, str]:
         if sample.is_idle_pad or sample.tower_no.strip().upper() in IDLE_TOWER_TOKENS:
