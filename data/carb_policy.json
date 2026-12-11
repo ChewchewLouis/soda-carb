@@ -1,0 +1,15 @@
+{
+  "version_id": "carb-v1",
+  "revision": 1,
+  "co2_ref": 38.5,
+  "temp_ref": 32.0,
+  "titer_ref": 102.0,
+  "feature_scales": [4.0, 6.0, 8.0],
+  "zero_var_floor": 1e-12,
+  "learning_rate": 0.08,
+  "grad_clip_norm": 1.5,
+  "crust_z_limit": 3.0,
+  "high_load_flow_min": 42.0,
+  "initial_weights": [0.14, -0.09, 0.11],
+  "initial_bias": 0.72
+}

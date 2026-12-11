@@ -1,0 +1,17 @@
+{
+  "batch_id": "carb-shift-20261209-01",
+  "window_start_ts": 1765200000,
+  "window_end_ts": 1765203600,
+  "samples": [
+    {"sample_uid": "S-001", "tower_no": "T01", "sampled_ts": 1765200300, "kiln_co2_pct": 39.4, "bottom_temp_c": 31.2, "titer_nd": 103.5, "brine_flow_m3h": 35.0, "observed_yield": 0.768, "is_idle_pad": false, "shard_tag": "sh-east-a"},
+    {"sample_uid": "S-002", "tower_no": "T02", "sampled_ts": 1765200600, "kiln_co2_pct": 38.1, "bottom_temp_c": 32.6, "titer_nd": 101.2, "brine_flow_m3h": 34.2, "observed_yield": 0.715, "is_idle_pad": false, "shard_tag": "sh-east-a"},
+    {"sample_uid": "S-003", "tower_no": "T03", "sampled_ts": 1765200900, "kiln_co2_pct": 40.2, "bottom_temp_c": 30.8, "titer_nd": 104.8, "brine_flow_m3h": 46.5, "observed_yield": 0.812, "is_idle_pad": false, "shard_tag": "sh-east-b"},
+    {"sample_uid": "S-004", "tower_no": "T04", "sampled_ts": 1765201200, "kiln_co2_pct": 37.8, "bottom_temp_c": 33.1, "titer_nd": 100.6, "brine_flow_m3h": 33.8, "observed_yield": 0.692, "is_idle_pad": false, "shard_tag": "sh-east-b"},
+    {"sample_uid": "S-005", "tower_no": "PAD", "sampled_ts": 1765201500, "kiln_co2_pct": 0.0, "bottom_temp_c": 0.0, "titer_nd": 0.0, "brine_flow_m3h": 0.0, "observed_yield": 0.0, "is_idle_pad": true, "shard_tag": "sh-pad"},
+    {"sample_uid": "S-006", "tower_no": "T05", "sampled_ts": 1765201800, "kiln_co2_pct": 39.8, "bottom_temp_c": 31.5, "titer_nd": 102.9, "brine_flow_m3h": 44.0, "observed_yield": 0.785, "is_idle_pad": false, "shard_tag": "sh-west-a"},
+    {"sample_uid": "S-007", "tower_no": "T06", "sampled_ts": 1765202100, "kiln_co2_pct": 38.9, "bottom_temp_c": 32.1, "titer_nd": 102.3, "brine_flow_m3h": 36.4, "observed_yield": 0.742, "is_idle_pad": false, "shard_tag": "sh-west-a"},
+    {"sample_uid": "S-008", "tower_no": "T07", "sampled_ts": 1765202400, "kiln_co2_pct": 40.5, "bottom_temp_c": 30.4, "titer_nd": 105.1, "brine_flow_m3h": 47.2, "observed_yield": 0.824, "is_idle_pad": false, "shard_tag": "sh-west-b"},
+    {"sample_uid": "S-009", "tower_no": "T08", "sampled_ts": 1765202700, "kiln_co2_pct": 37.5, "bottom_temp_c": 33.4, "titer_nd": 99.8, "brine_flow_m3h": 32.1, "observed_yield": 0.678, "is_idle_pad": false, "shard_tag": "sh-west-b"},
+    {"sample_uid": "S-010", "tower_no": "T09", "sampled_ts": 1765204200, "kiln_co2_pct": 41.0, "bottom_temp_c": 29.5, "titer_nd": 106.0, "brine_flow_m3h": 39.0, "observed_yield": 0.840, "is_idle_pad": false, "shard_tag": "sh-future"}
+  ]
+}
